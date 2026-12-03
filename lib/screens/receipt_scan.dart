@@ -128,9 +128,14 @@ class _Reading extends StatefulWidget {
 }
 
 class _ReadingState extends State<_Reading> {
+  bool slow = false;
+
   @override
   void initState() {
     super.initState();
+    Future<void>.delayed(const Duration(seconds: 20), () {
+      if (mounted) setState(() => slow = true);
+    });
     ReceiptAI.read(widget.pages, mainCategoryId: widget.mainCategoryId).then<Object>((r) => r, onError: (Object e) {
       return e is ReceiptError ? e : ReceiptError('failed', '$e');
     }).then((v) {
@@ -147,7 +152,8 @@ class _ReadingState extends State<_Reading> {
             child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
               T('Reading the receipt…', style: TextStyle(fontWeight: FontWeight.w700, color: lc.text)),
               const SizedBox(height: 4),
-              T('Sorting the items into categories', style: TextStyle(fontSize: 12.5, color: lc.muted)),
+              T(slow ? 'Long receipts can take a minute or two. Keep the app open.' : 'Sorting the items into categories',
+                  style: TextStyle(fontSize: 12.5, color: lc.muted)),
             ]),
           ),
         ]),

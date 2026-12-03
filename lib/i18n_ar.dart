@@ -900,4 +900,5 @@ const arabic = <String, String>{
   "This phone's code for approving AI receipt reading": "رمز هذا الجوال لاعتماد قراءة الفواتير بالذكاء الاصطناعي",
   "Check the {n} items marked ⚠: their prices may be misread.": "راجع الأصناف المعلَّمة ⚠ (العدد: {n})، فقد تكون أسعارها مقروءة خطأ.",
   "That is {d} different from the total. Some prices may be misread: check them against the receipt. What is left is in \"Adjustment\".": "الفرق عن الإجمالي {d}. قد تكون بعض الأسعار مقروءة خطأ، فطابقها مع الفاتورة. وما تبقّى في سطر «تسوية».",
+  "Long receipts can take a minute or two. Keep the app open.": "قد تستغرق الفواتير الطويلة دقيقة أو دقيقتين. أبقِ التطبيق مفتوحًا.",
 };

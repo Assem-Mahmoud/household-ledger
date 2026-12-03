@@ -80,7 +80,10 @@ class ReceiptError implements Exception {
 class ReceiptAI {
   /// Newest model first; the next one is tried if a model isn't available to the project.
   /// Fast lite model first (receipts are mostly reading text); the bigger model if it fails.
-  static const _models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
+  static const _models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-flash-lite'];
+
+  /// The bigger model thinks before answering: give it longer.
+  static Duration _wait(String model) => Duration(seconds: model.contains('lite') ? 90 : 150);
 
   /// A tester secret registered once in Firebase (App Check → Manage debug tokens), set at build time.
   static const _sharedDebugToken = String.fromEnvironment('APPCHECK_DEBUG_TOKEN');
@@ -174,7 +177,13 @@ class ReceiptAI {
       final uri = Uri.https('firebasevertexai.googleapis.com', 'v1beta/projects/${opts.projectId}/models/$model:generateContent');
       final started = DateTime.now();
       try {
-        final (code, text) = await _post(uri, headers, payload);
+        var (code, text) = await _post(uri, headers, payload, _wait(model));
+        // "high demand" and similar hiccups are usually gone a few seconds later: one more try
+        if (code == 500 || code == 503) {
+          debugPrint('Receipt AI $model: $code, retrying');
+          await Future<void>.delayed(const Duration(seconds: 3));
+          (code, text) = await _post(uri, headers, payload, _wait(model));
+        }
         final secs = DateTime.now().difference(started).inSeconds;
         if (code == 200) {
           final r = _parse(jsonDecode(text) as Map<String, dynamic>, mainCategoryId, cats);
@@ -202,13 +211,13 @@ class ReceiptAI {
     throw ReceiptError(offline ? 'offline' : 'failed', problems.join('\n').replaceAll('[offline] ', ''));
   }
 
-  static Future<(int, String)> _post(Uri uri, Map<String, String> headers, String body) async {
+  static Future<(int, String)> _post(Uri uri, Map<String, String> headers, String body, Duration wait) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
       final req = await client.postUrl(uri);
       headers.forEach(req.headers.set);
       req.add(utf8.encode(body));
-      final res = await req.close().timeout(const Duration(seconds: 60));
+      final res = await req.close().timeout(wait);
       final text = await res.transform(utf8.decoder).join();
       return (res.statusCode, text);
     } on SocketException catch (e) {
@@ -218,7 +227,7 @@ class ReceiptAI {
     } on HttpException catch (e) {
       throw ReceiptError('failed', '[offline] ${e.message}');
     } on TimeoutException {
-      throw ReceiptError('failed', 'no answer within 60 s');
+      throw ReceiptError('failed', 'no answer within ${wait.inSeconds} s');
     } on Exception catch (e) {
       throw ReceiptError('failed', '$e');
     } finally {
