@@ -284,6 +284,8 @@ class AppState extends ChangeNotifier {
     if (key == 'cycleDay') period = periodFor(DateTime.now(), cycleStartDay);
     // the new-SMS notification (Android side) skips senders you blocked
     if (key == 'blockedSenders') await Native.setPrefText('blockedSenders', value);
+    // ...and, once banks are picked, messages from any other sender
+    if (key == 'senders') await Native.setPrefText('allowedSenders', lines('senders').join('\n'));
     if (key == 'autoConfirm') await _syncAutoKeys();
     if (notify) notifyListeners();
   }
@@ -297,6 +299,7 @@ class AppState extends ChangeNotifier {
     }
     await Native.setPref('smsAlerts', flag('smsAlerts') && flag('smsOn'));
     await Native.setPrefText('blockedSenders', lines('blockedSenders').join('\n'));
+    await Native.setPrefText('allowedSenders', lines('senders').join('\n'));
     await Native.setPrefText('taughtSenders', templates.map((t) => t.sender).where((s) => s.isNotEmpty).join('\n'));
     await Native.setLang(lang);
   }

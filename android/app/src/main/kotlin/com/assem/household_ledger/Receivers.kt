@@ -128,6 +128,12 @@ class SmsReceiver : BroadcastReceiver() {
                 n.isNotEmpty() && from.contains(n)
             }) return
 
+        // once banks are picked in the app, only their messages (or a taught format's sender) notify
+        val allowed = (prefs.getString("allowedSenders", "") ?: "").split("\n")
+            .map { it.lowercase().replace(Regex("[^a-z0-9\u0600-\u06ff]"), "") }
+            .filter { it.isNotEmpty() }
+        if (allowed.isNotEmpty() && !taught && allowed.none { from.isNotEmpty() && (from == it || from.contains(it)) }) return
+
         val sender = parts[0].originatingAddress ?: "Bank"
         val ar = Reminder.arabic(ctx)
         Notifier.show(

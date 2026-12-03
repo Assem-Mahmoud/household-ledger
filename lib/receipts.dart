@@ -247,7 +247,9 @@ Be careful to keep each price with its own item. On many Saudi supermarket recei
 The code line that comes AFTER an item's names starts the NEXT item; never take a price from it. The line total of an item is the number on its own English name line.
 Check each item: N × unit price must equal the line total. And all item prices together must equal the receipt's grand total; if they don't, re-read the receipt before answering.
 
-For each item give, in this order:
+First, in "lines", copy the receipt's printed text line by line from top to bottom, exactly as printed: one string per printed line, Arabic lines too, numbers as printed (barcode lines with "N x price" and tax code, name lines with their amount at the end, promotion lines with their negative amount, and the Total line). Keep a weighed item's code line even if it has no price. When the receipt is in several photos, give the overlapping lines only once.
+
+Then for each item give, in this order:
 - count: the N before "x" on its code line (1 if there is none).
 - unit_price: the price after "x" on its code line, or 0 if there is none.
 - raw: the item name as printed (the English name line if there is one, else the Arabic).
@@ -267,6 +269,7 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
         'type': 'OBJECT',
         'properties': {
           'is_receipt': {'type': 'BOOLEAN'},
+          'lines': {'type': 'ARRAY', 'items': {'type': 'STRING'}},
           'merchant': {'type': 'STRING'},
           'date': {'type': 'STRING'},
           'total': {'type': 'NUMBER'},
@@ -294,8 +297,8 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
             },
           },
         },
-        'required': ['is_receipt', 'merchant', 'date', 'total', 'prices_include_vat', 'vat', 'discount', 'items'],
-        'propertyOrdering': ['is_receipt', 'merchant', 'date', 'items', 'total', 'prices_include_vat', 'vat', 'discount'],
+        'required': ['is_receipt', 'lines', 'merchant', 'date', 'total', 'prices_include_vat', 'vat', 'discount', 'items'],
+        'propertyOrdering': ['is_receipt', 'lines', 'merchant', 'date', 'items', 'total', 'prices_include_vat', 'vat', 'discount'],
       };
 
   static double _num(Object? v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
@@ -318,48 +321,47 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
     if (d['is_receipt'] == false || raw.isEmpty) throw ReceiptError('unreadable');
 
     final byName = {for (final c in cats) c.name.toLowerCase(): c.id};
-    final items = <TxnItem>[];
+    final ai = <_AiItem>[];
     for (final r in raw.whereType<Map>()) {
       final count = _num(r['count']);
       final unit = _num(r['unit_price']);
       final lineTotal = _num(r['line_total']);
-      final price = lineTotal - _num(r['promo']).abs();
       if (lineTotal == 0) continue;
-      // the code line and the name line disagree: a price was probably taken from the next item
-      final doubt = unit > 0 && count > 0 && (count * unit - lineTotal).abs() > 0.05;
-      final printed = '${r['raw'] ?? ''}'.trim();
-      final en = '${r['name_en'] ?? ''}'.trim();
-      final ar = '${r['name_ar'] ?? ''}'.trim();
-      var catId = byName['${r['category'] ?? ''}'.toLowerCase()] ?? mainCategoryId;
       var sub = '${r['sub'] ?? ''}';
       if (sub == 'none') sub = '';
-      // what the user chose for this item before wins over the AI's guess
-      final known = app.itemRules[AppState.itemKey(printed.isNotEmpty ? printed : en)];
-      if (known != null && app.cat(known.$1) != null && !(app.cat(known.$1)!.archived)) {
-        catId = known.$1;
-        sub = known.$2;
-      }
-      if (!hasSubs(catId)) {
-        sub = '';
-      } else if (!subCats.any((s) => s.key == sub)) {
-        sub = 'other';
-      }
-      items.add(TxnItem(
-        name: isAr ? (ar.isNotEmpty ? ar : (en.isNotEmpty ? en : printed)) : (en.isNotEmpty ? en : printed),
-        raw: printed.isNotEmpty ? printed : en,
+      ai.add(_AiItem(
+        raw: '${r['raw'] ?? ''}'.trim(),
+        en: '${r['name_en'] ?? ''}'.trim(),
+        ar: '${r['name_ar'] ?? ''}'.trim(),
         qty: '${r['qty'] ?? ''}'.trim(),
-        price: (price * 100).round() / 100,
-        categoryId: catId,
+        price: lineTotal - _num(r['promo']).abs(),
+        catId: byName['${r['category'] ?? ''}'.toLowerCase()] ?? mainCategoryId,
         sub: sub,
-      )..doubt = doubt);
+        // the code line and the name line disagree: a price was probably taken from the next item
+        doubt: unit > 0 && count > 0 && (count * unit - lineTotal).abs() > 0.05,
+      ));
     }
-    if (items.isEmpty) throw ReceiptError('unreadable');
+    if (ai.isEmpty) throw ReceiptError('unreadable');
+
+    var total = _num(d['total']);
+    // The printed lines, read top to bottom. Where the layout is the usual code line / names / total /
+    // promotions block (LULU and most Saudi supermarkets), prices are taken from the lines themselves:
+    // that keeps every price with its own item. The AI's reading still gives names and categories.
+    final lines = ((d['lines'] as List?) ?? const []).map((l) => '$l').toList();
+    final parsed = parseReceiptLines(lines);
+    if (parsed.total != null && parsed.total! > 0) total = parsed.total!;
+    List<TxnItem> items = [for (final a in ai) _item(a, mainCategoryId)];
+    if (parsed.blocks.isNotEmpty && total > 0) {
+      final fromLines = _fromBlocks(parsed.blocks, ai, mainCategoryId);
+      double miss(List<TxnItem> l) => (l.fold(0.0, (s, i) => s + i.price) - total).abs() + l.where((i) => i.doubt).length * 5;
+      if (miss(fromLines) <= miss(items)) items = fromLines;
+    }
 
     // prices printed before VAT: spread the VAT over the lines so they add up to what was paid
     final vat = _num(d['vat']);
     if (d['prices_include_vat'] == false && vat > 0) {
       final sum = items.fold(0.0, (s, i) => s + i.price);
-      if (sum > 0) {
+      if (sum > 0 && (sum - total).abs() > 0.05) {
         for (final i in items) {
           i.price = ((i.price * (1 + vat / sum)) * 100).round() / 100;
         }
@@ -369,7 +371,7 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
     final discount = _num(d['discount']).abs();
     if (discount > 0) {
       final sum = items.fold(0.0, (s, i) => s + i.price);
-      if (sum > discount) {
+      if (sum > discount && (sum - total).abs() > 0.05) {
         for (final i in items) {
           i.price = ((i.price * (1 - discount / sum)) * 100).round() / 100;
         }
@@ -377,6 +379,157 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
     }
     var date = '${d['date'] ?? ''}';
     if (!RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date) || DateTime.tryParse(date) == null) date = '';
-    return ReceiptResult('${d['merchant'] ?? ''}'.trim(), date.isEmpty ? null : date, _num(d['total']), items);
+    return ReceiptResult('${d['merchant'] ?? ''}'.trim(), date.isEmpty ? null : date, total, items);
+  }
+
+  static TxnItem _item(_AiItem a, int mainCategoryId, {String? raw, double? price, String? qty, bool? doubt}) {
+    final printed = raw ?? (a.raw.isNotEmpty ? a.raw : a.en);
+    var catId = a.catId;
+    var sub = a.sub;
+    // what the user chose for this item before wins over the AI's guess
+    final known = app.itemRules[AppState.itemKey(printed)] ?? app.itemRules[AppState.itemKey(a.raw)];
+    if (known != null && app.cat(known.$1) != null && !(app.cat(known.$1)!.archived)) {
+      catId = known.$1;
+      sub = known.$2;
+    }
+    if (!hasSubs(catId)) {
+      sub = '';
+    } else if (!subCats.any((s) => s.key == sub)) {
+      sub = 'other';
+    }
+    final en = a.en.isNotEmpty ? a.en : printed;
+    return TxnItem(
+      name: isAr ? (a.ar.isNotEmpty ? a.ar : en) : en,
+      raw: printed,
+      qty: qty ?? a.qty,
+      price: ((price ?? a.price) * 100).round() / 100,
+      categoryId: catId,
+      sub: sub,
+    )..doubt = doubt ?? a.doubt;
+  }
+
+  static String _norm(String s) => s.toLowerCase().replaceAll(RegExp(r'[^a-z0-9؀-ۿ]'), '');
+
+  /// Items from the printed blocks, each matched to the AI's item of the same name (or position).
+  static List<TxnItem> _fromBlocks(List<ReceiptBlock> blocks, List<_AiItem> ai, int mainCategoryId) {
+    final used = <int>{};
+    final match = List<int?>.filled(blocks.length, null);
+    for (var b = 0; b < blocks.length; b++) {
+      final n = _norm(blocks[b].name);
+      if (n.isEmpty) continue;
+      for (var i = 0; i < ai.length; i++) {
+        if (used.contains(i)) continue;
+        final r = _norm(ai[i].raw);
+        if (r.isNotEmpty && (r == n || r.contains(n) || n.contains(r))) {
+          match[b] = i;
+          used.add(i);
+          break;
+        }
+      }
+    }
+    // the rest in order
+    var next = 0;
+    for (var b = 0; b < blocks.length; b++) {
+      if (match[b] != null) continue;
+      while (next < ai.length && used.contains(next)) {
+        next++;
+      }
+      if (next < ai.length) {
+        match[b] = next;
+        used.add(next);
+      }
+    }
+    final out = <TxnItem>[];
+    for (var b = 0; b < blocks.length; b++) {
+      final bl = blocks[b];
+      final name = bl.name.isNotEmpty ? bl.name : bl.ar;
+      final a = match[b] != null
+          ? ai[match[b]!]
+          : _AiItem(raw: name, en: bl.name, ar: bl.ar, qty: '', price: bl.price, catId: mainCategoryId, sub: '', doubt: false);
+      final count = bl.count == bl.count.roundToDouble() ? bl.count.toInt().toString() : bl.count.toString();
+      out.add(_item(a, mainCategoryId, raw: name, price: bl.price, qty: bl.count > 1 ? count : '', doubt: false));
+    }
+    return out;
   }
 }
+
+class _AiItem {
+  final String raw, en, ar, qty, sub;
+  final double price;
+  final int catId;
+  final bool doubt;
+  _AiItem({required this.raw, required this.en, required this.ar, required this.qty, required this.price,
+      required this.catId, required this.sub, required this.doubt});
+}
+
+/// One item block of a printed receipt.
+class ReceiptBlock {
+  double count;
+  double unit;
+  String name = ''; // the line carrying the line total (English name on LULU)
+  String ar = '';
+  double? lineTotal;
+  double promo = 0;
+  ReceiptBlock(this.count, this.unit);
+  double get price => (lineTotal ?? 0) - promo;
+}
+
+class ParsedReceipt {
+  final List<ReceiptBlock> blocks;
+  final double? total;
+  ParsedReceipt(this.blocks, this.total);
+}
+
+final _amt = r'(-?\d{1,6}[.,]\d{2})';
+final _codeLine = RegExp(r'^\*?\d{6,14}\s+(\d+(?:\.\d+)?)?\s*(?:[xX×]\s*' + _amt + r')?\s*(?:[A-Z]\d{0,2})?\s*$');
+final _endsWithAmount = RegExp(r'^(.*?)\s*' + _amt + r'\s*$');
+final _totalLine = RegExp(r'^(?:grand\s+total|net\s+total|total|الإجمالي|المجموع)\b[^0-9-]*' + _amt + r'\s*$', caseSensitive: false);
+final _latin = RegExp(r'[A-Za-z]');
+
+double _d(String s) => double.parse(s.replaceAll(',', '.'));
+
+/// Reads receipts laid out as blocks: a code line (barcode, "N x unit price", tax code), the names
+/// with the line total at the end of a name line, then promotion lines with negative amounts.
+ParsedReceipt parseReceiptLines(List<String> lines) {
+  final blocks = <ReceiptBlock>[];
+  ReceiptBlock? cur;
+  double? total;
+  for (final raw in lines) {
+    final l = raw.trim();
+    if (l.isEmpty) continue;
+    final code = _codeLine.firstMatch(l);
+    if (code != null) {
+      cur = ReceiptBlock(double.tryParse(code.group(1) ?? '') ?? 1, code.group(2) != null ? _d(code.group(2)!) : 0);
+      blocks.add(cur);
+      continue;
+    }
+    final t = _totalLine.firstMatch(l);
+    if (t != null) {
+      total ??= _d(t.group(1)!);
+      cur = null;
+      continue;
+    }
+    final b = cur;
+    if (b == null) continue;
+    if (RegExp(r'^[A-Z]\d{1,2}$').hasMatch(l)) continue; // tax code on its own line
+    final e = _endsWithAmount.firstMatch(l);
+    if (e != null) {
+      final v = _d(e.group(2)!);
+      if (v < 0) {
+        if (b.lineTotal != null) b.promo += -v;
+        continue;
+      }
+      // the name line with the line total; an English line wins over an Arabic one
+      if (b.lineTotal == null || (!_latin.hasMatch(b.name) && _latin.hasMatch(e.group(1)!))) {
+        if (b.lineTotal != null && b.ar.isEmpty) b.ar = b.name;
+        b.name = e.group(1)!.trim();
+        b.lineTotal = v;
+        continue;
+      }
+    }
+    if (b.lineTotal == null && b.ar.isEmpty) b.ar = l;
+  }
+  blocks.removeWhere((b) => b.lineTotal == null);
+  return ParsedReceipt(blocks, total);
+}
+
