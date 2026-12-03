@@ -5,6 +5,7 @@ import 'brand.dart';
 import 'cloud.dart';
 import 'i18n.dart';
 import 'lock.dart';
+import 'receipts.dart';
 
 import 'screens/activity.dart';
 import 'screens/analytics.dart';
@@ -21,6 +22,7 @@ Future<void> main() async {
   await app.init();
   await AppLock.init();
   await Cloud.init();
+  ReceiptAI.init(); // App Check for receipt scanning; runs in the background
   AppLock.lockNow(); // the PIN is asked for once the opening animation ends
   runApp(const LedgerApp());
 }

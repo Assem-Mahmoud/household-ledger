@@ -8,6 +8,7 @@ import '../state.dart';
 import '../theme.dart';
 import '../widgets.dart';
 import 'plan.dart' show editFund;
+import 'receipt_scan.dart';
 import 'profile.dart' show accountIcon, editAccount;
 
 /// Add or edit a manual entry. "Save & add another" supports quick end-of-day logging.
@@ -135,9 +136,97 @@ class _EntryFormState extends State<EntryForm> {
     }
   }
 
+  Future<void> _scanSplit() async {
+    final root = app.rootOf(widget.existing!);
+    final ok = await scanReceipt(context,
+        mainCategoryId: root.categoryId,
+        expected: app.purchaseTotal(root),
+        merchant: root.merchant,
+        onSave: (lines, r) => app.saveSplit(root, lines));
+    if (ok && mounted) Navigator.pop(context);
+  }
+
+  Future<void> _openItems() async {
+    final root = app.rootOf(widget.existing!);
+    final ok = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ReceiptItemsScreen(
+          lines: app.itemsOf(root),
+          expected: app.purchaseTotal(root),
+          merchant: root.merchant,
+          mainCategoryId: root.categoryId,
+          onSave: (lines) => app.saveSplit(root, lines),
+        ),
+      ),
+    );
+    if (ok == true && mounted) Navigator.pop(context);
+  }
+
+  Future<void> _undoSplit() async {
+    final root = app.rootOf(widget.existing!);
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const T('Undo the split?'),
+        content: Text(tr('The receipt items are removed and the purchase goes back to one entry of {a} {cur} in {cat}.',
+            {'a': fmtAuto(app.purchaseTotal(root)), 'cur': app.currency, 'cat': app.cat(root.categoryId)?.display ?? ''})),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const T('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const T('Undo split')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await app.undoSplit(root);
+    if (mounted) Navigator.pop(context);
+  }
+
+  Widget _receiptCard() {
+    final t = widget.existing!;
+    final items = app.itemsOf(t);
+    if (items.isEmpty) {
+      return Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: OutlinedButton.icon(
+          icon: const Icon(Icons.receipt_long_outlined, size: 18),
+          label: const T('Split with receipt'),
+          onPressed: _scanSplit,
+        ),
+      );
+    }
+    final root = app.rootOf(t);
+    final c = lc;
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 8, 4),
+      decoration: BoxDecoration(color: c.primarySoft, borderRadius: BorderRadius.circular(16)),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Icon(Icons.receipt_long, size: 18, color: c.onPrimarySoft),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(trn(items.length, 'Split from receipt · {n} item', 'Split from receipt · {n} items'),
+                style: TextStyle(fontWeight: FontWeight.w700, color: c.onPrimarySoft)),
+          ),
+        ]),
+        const SizedBox(height: 4),
+        Text(
+          tr('This is part of a {a} {cur} purchase. Its amount and category come from the receipt items.',
+              {'a': fmtAuto(app.purchaseTotal(root)), 'cur': app.currency}),
+          style: TextStyle(fontSize: 12.5, color: c.onPrimarySoft),
+        ),
+        Row(children: [
+          TextButton(onPressed: _openItems, child: const T('Receipt items')),
+          TextButton(onPressed: _undoSplit, child: const T('Undo split')),
+        ]),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cats = app.active(kind);
+    final split = widget.existing != null && app.isSplit(widget.existing!);
     if (categoryId != null && app.cat(categoryId!)?.kind != kind) categoryId = null;
     final editing = widget.existing != null;
     return Scaffold(
@@ -162,6 +251,7 @@ class _EntryFormState extends State<EntryForm> {
           TextField(
             controller: amountCtl,
             autofocus: !editing,
+            readOnly: split,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w600, fontFeatures: tabular),
             decoration: InputDecoration(
@@ -170,6 +260,10 @@ class _EntryFormState extends State<EntryForm> {
               border: const OutlineInputBorder(),
             ),
           ),
+          if (editing && kind == 'expense') ...[
+            const SizedBox(height: 12),
+            _receiptCard(),
+          ],
           const SizedBox(height: 16),
           const Eyebrow('Category'),
           const SizedBox(height: 8),
@@ -183,7 +277,7 @@ class _EntryFormState extends State<EntryForm> {
                   avatar: Icon(categoryIcon(c), size: 18, color: categoryColor(c)),
                   label: Text(c.display),
                   selected: categoryId == c.id,
-                  onSelected: (_) => setState(() => categoryId = c.id),
+                  onSelected: split ? null : (_) => setState(() => categoryId = c.id),
                 ),
             ],
           ),

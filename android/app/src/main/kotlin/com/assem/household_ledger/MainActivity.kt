@@ -10,7 +10,13 @@ import java.io.File
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
+import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -24,6 +30,8 @@ class MainActivity : FlutterActivity() {
     private var pendingPermissionResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingCreateResult: MethodChannel.Result? = null
+    private var pendingReceiptResult: MethodChannel.Result? = null
+    private var receiptPhoto: File? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -248,6 +256,70 @@ class MainActivity : FlutterActivity() {
                         }
                     }
 
+                    // Receipt scanning: a photo from the camera app, or an image / PDF the user picks.
+                    "captureReceipt" -> {
+                        pendingReceiptResult?.success(null)
+                        pendingReceiptResult = result
+                        val dir = ReceiptProvider.dir(this)
+                        dir.listFiles()?.forEach { it.delete() }
+                        val name = "receipt-${System.currentTimeMillis()}.jpg"
+                        receiptPhoto = File(dir, name)
+                        val uri = ReceiptProvider.uriFor(name)
+                        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                            putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                            clipData = ClipData.newRawUri(name, uri)
+                            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        try {
+                            startActivityForResult(intent, CAMERA_REQUEST)
+                        } catch (e: ActivityNotFoundException) {
+                            pendingReceiptResult = null
+                            result.error("no_camera", "No camera app", null)
+                        }
+                    }
+
+                    "pickReceipt" -> {
+                        pendingReceiptResult?.success(null)
+                        pendingReceiptResult = result
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "application/pdf"))
+                        }
+                        try {
+                            startActivityForResult(intent, RECEIPT_PICK_REQUEST)
+                        } catch (e: ActivityNotFoundException) {
+                            pendingReceiptResult = null
+                            result.error("no_picker", "No file picker available", null)
+                        }
+                    }
+
+                    // Package name and signing-certificate SHA-1, sent with AI requests (API key restrictions).
+                    "appSignature" -> result.success(mapOf("package" to packageName, "sha1" to signingSha1()))
+
+                    "installedFromPlay" -> {
+                        val installer = try {
+                            if (Build.VERSION.SDK_INT >= 30) packageManager.getInstallSourceInfo(packageName).installingPackageName
+                            else @Suppress("DEPRECATION") packageManager.getInstallerPackageName(packageName)
+                        } catch (e: Exception) { null }
+                        result.success(installer == "com.android.vending")
+                    }
+
+                    // App Check debug secret of this phone (Firebase keeps it in its own preferences).
+                    "appCheckToken" -> {
+                        val prefs = appCheckPrefs(call.argument<String>("appId") ?: "")
+                        result.success(prefs.getString(APPCHECK_SECRET_KEY, null))
+                    }
+
+                    // Use one registered tester secret on every phone (set before App Check starts).
+                    "seedAppCheckToken" -> {
+                        val token = call.argument<String>("token") ?: ""
+                        if (token.isNotBlank()) {
+                            appCheckPrefs(call.argument<String>("appId") ?: "").edit().putString(APPCHECK_SECRET_KEY, token.trim()).commit()
+                        }
+                        result.success(null)
+                    }
+
                     "pickFile" -> {
                         pendingPickResult?.success(null)
                         pendingPickResult = result
@@ -323,9 +395,87 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun appCheckPrefs(appId: String): android.content.SharedPreferences {
+        fun b64(s: String) = Base64.encodeToString(s.toByteArray(), Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        val key = b64("[DEFAULT]") + "+" + b64(appId)
+        return getSharedPreferences("com.google.firebase.appcheck.debug.store.$key", Context.MODE_PRIVATE)
+    }
+
+    private fun signingSha1(): String {
+        return try {
+            val sigs = if (Build.VERSION.SDK_INT >= 28) {
+                val info = packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                info.signingInfo?.apkContentsSigners
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, PackageManager.GET_SIGNATURES).signatures
+            }
+            val first = sigs?.firstOrNull() ?: return ""
+            MessageDigest.getInstance("SHA-1").digest(first.toByteArray()).joinToString("") { "%02X".format(it) }
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /** Large photos are scaled down (about 4 megapixels) and sent as JPEG; PDFs are sent as they are. */
+    private fun shrinkImage(bytes: ByteArray): ByteArray {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return bytes
+        var sample = 1
+        while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > 16_000_000L) sample *= 2
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+            ?: return bytes
+        val pixels = bmp.width.toDouble() * bmp.height
+        val scale = minOf(1.0, Math.sqrt(4_000_000.0 / pixels), 3600.0 / maxOf(bmp.width, bmp.height))
+        val out = if (scale < 0.98) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt(), (bmp.height * scale).toInt(), true) else bmp
+        val bos = ByteArrayOutputStream()
+        out.compress(Bitmap.CompressFormat.JPEG, 85, bos)
+        return bos.toByteArray()
+    }
+
+    private fun finishReceipt(read: () -> Pair<String, ByteArray>?) {
+        val cb = pendingReceiptResult ?: return
+        pendingReceiptResult = null
+        Thread {
+            try {
+                val got = read()
+                val reply = got?.let { (mime, raw) ->
+                    if (mime.startsWith("image/")) mapOf("mime" to "image/jpeg", "bytes" to shrinkImage(raw))
+                    else mapOf("mime" to mime, "bytes" to raw)
+                }
+                runOnUiThread { cb.success(reply) }
+            } catch (e: Exception) {
+                runOnUiThread { cb.error("read_failed", e.message, null) }
+            } finally {
+                receiptPhoto?.delete()
+            }
+        }.start()
+    }
+
     @Deprecated("Uses the platform activity-result API, which FlutterActivity still forwards")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == CAMERA_REQUEST) {
+            val photo = receiptPhoto
+            finishReceipt {
+                if (resultCode != Activity.RESULT_OK || photo == null || !photo.exists() || photo.length() == 0L) null
+                else Pair("image/jpeg", photo.readBytes())
+            }
+            return
+        }
+        if (requestCode == RECEIPT_PICK_REQUEST) {
+            val uri = data?.data
+            finishReceipt {
+                if (resultCode != Activity.RESULT_OK || uri == null) null
+                else {
+                    val mime = contentResolver.getType(uri) ?: "image/jpeg"
+                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: throw IllegalStateException("cannot open")
+                    Pair(mime, bytes)
+                }
+            }
+            return
+        }
         if (requestCode == CREATE_REQUEST) {
             val cb = pendingCreateResult ?: return
             pendingCreateResult = null
@@ -390,6 +540,9 @@ class MainActivity : FlutterActivity() {
         private const val PERMISSION_REQUEST = 4711
         private const val PICK_REQUEST = 4712
         private const val CREATE_REQUEST = 4713
+        private const val CAMERA_REQUEST = 4714
+        private const val RECEIPT_PICK_REQUEST = 4715
+        private const val APPCHECK_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_SECRET"
         const val POST_NOTIFICATIONS = "android.permission.POST_NOTIFICATIONS"
     }
 }

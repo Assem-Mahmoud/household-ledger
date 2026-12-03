@@ -76,6 +76,10 @@ class Txn {
   int createdAt;
   int? accountId;
 
+  /// Set on the extra parts of an entry split by a receipt (e.g. the Personal care part of a LULU bill).
+  /// The parent keeps the bank SMS link and the main category.
+  int? parentId;
+
   Txn({
     this.id,
     required this.kind,
@@ -88,6 +92,7 @@ class Txn {
     this.smsKey,
     int? createdAt,
     this.accountId,
+    this.parentId,
   }) : createdAt = createdAt ?? DateTime.now().millisecondsSinceEpoch;
 
   String get label => merchant.isNotEmpty ? merchant : note;
@@ -104,6 +109,7 @@ class Txn {
         smsKey: m['sms_key'] as String?,
         createdAt: (m['created_at'] as int?) ?? 0,
         accountId: m['account_id'] as int?,
+        parentId: m['parent_id'] as int?,
       );
 
   Map<String, Object?> toMap() => {
@@ -118,6 +124,54 @@ class Txn {
         'sms_key': smsKey,
         'created_at': createdAt,
         'account_id': accountId,
+        'parent_id': parentId,
+      };
+}
+
+/// One line of a scanned receipt, kept under the entry it belongs to ([txnId] is the parent entry).
+class TxnItem {
+  int? id;
+  int txnId;
+  String name; // readable name in the language it was scanned in
+  String raw; // as printed on the receipt; used to remember the category next time
+  String qty;
+  double price; // final line amount, VAT included
+  int categoryId;
+  String sub; // sub-category key, e.g. 'meat' (see receipts.dart), '' when none
+
+  TxnItem({
+    this.id,
+    this.txnId = 0,
+    required this.name,
+    this.raw = '',
+    this.qty = '',
+    required this.price,
+    required this.categoryId,
+    this.sub = '',
+  });
+
+  TxnItem copy() => TxnItem(id: id, txnId: txnId, name: name, raw: raw, qty: qty, price: price, categoryId: categoryId, sub: sub);
+
+  factory TxnItem.fromMap(Map<String, Object?> m) => TxnItem(
+        id: m['id'] as int?,
+        txnId: m['txn_id'] as int,
+        name: (m['name'] as String?) ?? '',
+        raw: (m['raw'] as String?) ?? '',
+        qty: (m['qty'] as String?) ?? '',
+        price: (m['price'] as num).toDouble(),
+        categoryId: m['category_id'] as int,
+        sub: (m['sub'] as String?) ?? '',
+      );
+
+  Map<String, Object?> toMap() => {
+        if (id != null) 'id': id,
+        'txn_id': txnId,
+        'name': name,
+        'raw': raw,
+        'qty': qty,
+        'price': price,
+        'category_id': categoryId,
+        'sub': sub,
       };
 }
 

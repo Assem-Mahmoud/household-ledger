@@ -75,9 +75,10 @@ class AppState extends ChangeNotifier {
 
   Future<void> init() async {
     final path = p.join(await getDatabasesPath(), 'ledger.db');
-    db = await openDatabase(path, version: 3, onCreate: _create, onUpgrade: (d, from, to) async {
+    db = await openDatabase(path, version: 4, onCreate: _create, onUpgrade: (d, from, to) async {
       if (from < 2) await _createPlanTables(d);
       if (from < 3) await _upgradeTo3(d);
+      if (from < 4) await _upgradeTo4(d);
     });
     await _loadSettings();
     language.value = settings['lang']?.isNotEmpty == true ? settings['lang']! : 'system';
@@ -85,6 +86,7 @@ class AppState extends ChangeNotifier {
     setLanguage(language.value);
     await _loadCategories();
     await _loadTxns();
+    await _loadItems();
     await _loadOverrides();
     await _loadRules();
     await _loadPending();
@@ -111,6 +113,19 @@ class AppState extends ChangeNotifier {
     await d.execute('''CREATE TABLE IF NOT EXISTS fund_status(
       period TEXT NOT NULL, fund_id INTEGER NOT NULL, kind TEXT NOT NULL, amount REAL NOT NULL,
       prev_due TEXT, prev_saved REAL, PRIMARY KEY(period, fund_id, kind))''');
+  }
+
+  /// v4: receipt items. An entry split by a receipt keeps its items here; parts in other
+  /// categories become extra entries pointing to it (parent_id).
+  Future<void> _upgradeTo4(Database d) async {
+    final cols = await d.rawQuery('PRAGMA table_info(txns)');
+    if (!cols.any((c) => c['name'] == 'parent_id')) await d.execute('ALTER TABLE txns ADD COLUMN parent_id INTEGER');
+    await d.execute('''CREATE TABLE IF NOT EXISTS txn_items(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, txn_id INTEGER NOT NULL, name TEXT NOT NULL, raw TEXT, qty TEXT,
+      price REAL NOT NULL, category_id INTEGER NOT NULL, sub TEXT)''');
+    await d.execute('CREATE INDEX IF NOT EXISTS txn_items_txn ON txn_items(txn_id)');
+    await d.execute('''CREATE TABLE IF NOT EXISTS item_rules(
+      keyword TEXT PRIMARY KEY, category_id INTEGER NOT NULL, sub TEXT)''');
   }
 
   Future<void> _createPlanTables(Database d) async {
@@ -148,6 +163,7 @@ class AppState extends ChangeNotifier {
       PRIMARY KEY(period, scope, level))''');
     await _createPlanTables(d);
     await _upgradeTo3(d);
+    await _upgradeTo4(d);
 
     final ids = <String, int>{};
     for (var i = 0; i < seedCategories.length; i++) {
@@ -396,6 +412,11 @@ class AppState extends ChangeNotifier {
       if (t.smsKey == null && await _linkPendingToEntries() > 0) await _loadPending();
     } else {
       await db.update('txns', t.toMap(), where: 'id = ?', whereArgs: [t.id]);
+      // the other parts of a split receipt follow the date, merchant and card of the main entry
+      if (t.parentId == null) {
+        await db.update('txns', {'date': t.date, 'merchant': t.merchant, 'account_id': t.accountId},
+            where: 'parent_id = ?', whereArgs: [t.id]);
+      }
     }
     await _loadTxns();
     notifyListeners();
@@ -404,7 +425,15 @@ class AppState extends ChangeNotifier {
 
   Future<void> deleteTxn(Txn t) async {
     if (t.id == null) return;
+    // a split receipt is one purchase: deleting any part removes all of it
+    if (t.parentId != null) {
+      final root = txnById(t.parentId!);
+      if (root != null) return deleteTxn(root);
+    }
+    await db.delete('txns', where: 'parent_id = ?', whereArgs: [t.id]);
+    await db.delete('txn_items', where: 'txn_id = ?', whereArgs: [t.id]);
     await db.delete('txns', where: 'id = ?', whereArgs: [t.id]);
+    await _loadItems();
     if (t.smsKey != null) {
       // let the message come back to the review list
       await db.update('sms_inbox', {'status': 'pending'}, where: 'sms_key = ?', whereArgs: [t.smsKey]);
@@ -412,6 +441,114 @@ class AppState extends ChangeNotifier {
     }
     await _loadTxns();
     notifyListeners();
+  }
+
+  // -------------------------------------------------------- receipt items
+
+  /// Receipt items per parent entry id.
+  Map<int, List<TxnItem>> items = {};
+
+  /// Remembered item names (lower-case, as printed) -> (category id, sub-category).
+  Map<String, (int, String)> itemRules = {};
+
+  Future<void> _loadItems() async {
+    final rows = await db.query('txn_items', orderBy: 'id');
+    items = {};
+    for (final r in rows) {
+      final it = TxnItem.fromMap(r);
+      items.putIfAbsent(it.txnId, () => []).add(it);
+    }
+    final rr = await db.query('item_rules');
+    itemRules = {
+      for (final r in rr) r['keyword'] as String: (r['category_id'] as int, (r['sub'] as String?) ?? ''),
+    };
+  }
+
+  Txn? txnById(int id) {
+    for (final t in txns) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
+  /// The main entry of a split purchase (the entry itself when it isn't a part).
+  Txn rootOf(Txn t) => t.parentId == null ? t : (txnById(t.parentId!) ?? t);
+
+  List<Txn> partsOf(Txn root) => txns.where((t) => t.parentId != null && t.parentId == root.id).toList();
+
+  /// What was paid for the whole purchase (all parts of a split receipt).
+  double purchaseTotal(Txn t) {
+    final root = rootOf(t);
+    return root.amount + partsOf(root).fold(0.0, (s, p) => s + p.amount);
+  }
+
+  List<TxnItem> itemsOf(Txn t) => items[rootOf(t).id] ?? const [];
+  bool isSplit(Txn t) => t.parentId != null || (items[t.id]?.isNotEmpty ?? false);
+
+  static String itemKey(String raw) => raw.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+
+  /// Saves receipt [lines] under [root] (a saved entry): one entry per category, the main entry
+  /// keeping its category (or the biggest part's) and its bank SMS link. Remembers item categories.
+  Future<void> saveSplit(Txn root, List<TxnItem> lines) async {
+    if (root.id == null || lines.isEmpty) return;
+    final byCat = <int, double>{};
+    for (final l in lines) {
+      byCat[l.categoryId] = (byCat[l.categoryId] ?? 0) + l.price;
+    }
+    var mainCat = root.categoryId;
+    if (!byCat.containsKey(mainCat)) {
+      mainCat = byCat.entries.reduce((a, b) => b.value > a.value ? b : a).key;
+    }
+    double r2(double v) => (v * 100).round() / 100;
+    await db.transaction((tx) async {
+      await tx.delete('txns', where: 'parent_id = ?', whereArgs: [root.id]);
+      await tx.delete('txn_items', where: 'txn_id = ?', whereArgs: [root.id]);
+      await tx.update('txns', {'amount': r2(byCat[mainCat]!), 'category_id': mainCat}, where: 'id = ?', whereArgs: [root.id]);
+      for (final e in byCat.entries) {
+        if (e.key == mainCat) continue;
+        await tx.insert('txns', Txn(
+          kind: root.kind, amount: r2(e.value), categoryId: e.key, date: root.date, merchant: root.merchant,
+          source: 'split', createdAt: root.createdAt, accountId: root.accountId, parentId: root.id,
+        ).toMap());
+      }
+      for (final l in lines) {
+        await tx.insert('txn_items', (l.copy()..id = null..txnId = root.id!).toMap());
+        final k = itemKey(l.raw.isNotEmpty ? l.raw : l.name);
+        if (k.length >= 2 && !k.startsWith('#')) {
+          await tx.insert('item_rules', {'keyword': k, 'category_id': l.categoryId, 'sub': l.sub},
+              conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+      }
+    });
+    await _loadTxns();
+    await _loadItems();
+    notifyListeners();
+    for (final t in [txnById(root.id!), ...partsOf(root)]) {
+      if (t != null) await checkAlerts(t);
+    }
+  }
+
+  /// Puts a split purchase back together as one entry in its main category.
+  Future<void> undoSplit(Txn t) async {
+    final root = rootOf(t);
+    if (root.id == null) return;
+    final total = purchaseTotal(root);
+    await db.transaction((tx) async {
+      await tx.delete('txns', where: 'parent_id = ?', whereArgs: [root.id]);
+      await tx.delete('txn_items', where: 'txn_id = ?', whereArgs: [root.id]);
+      await tx.update('txns', {'amount': (total * 100).round() / 100}, where: 'id = ?', whereArgs: [root.id]);
+    });
+    await _loadTxns();
+    await _loadItems();
+    notifyListeners();
+  }
+
+  /// The saved entry for a bank SMS, once confirmed.
+  Txn? txnForSms(String smsKey) {
+    for (final t in txns) {
+      if (t.smsKey == smsKey) return t;
+    }
+    return null;
   }
 
   // ---------------------------------------------------------------- alerts
@@ -681,7 +818,9 @@ class AppState extends ChangeNotifier {
     final day = isoDate(DateTime.fromMillisecondsSinceEpoch(receivedAt));
     final rows = await db.query('txns',
         columns: ['id', 'category_id', 'merchant', 'account_id'],
-        where: "date = ? AND kind = ? AND ABS(amount - ?) < 0.01 AND sms_key IS NULL AND source IN ('import', 'manual')",
+        // a receipt typed in before its bank SMS may be split: compare the whole purchase
+        where: "date = ? AND kind = ? AND ABS(amount + COALESCE((SELECT SUM(c.amount) FROM txns c WHERE c.parent_id = txns.id), 0) - ?) < 0.01 "
+            "AND sms_key IS NULL AND parent_id IS NULL AND source IN ('import', 'manual')",
         whereArgs: [day, parsed.kind, parsed.amount],
         orderBy: 'id',
         limit: 1);
@@ -1433,7 +1572,7 @@ class AppState extends ChangeNotifier {
 
   static const _backupTables = [
     'categories', 'txns', 'budget_overrides', 'sms_inbox', 'rules', 'settings', 'alerts', 'plan_items', 'plan_status',
-    'accounts', 'funds', 'fund_status',
+    'accounts', 'funds', 'fund_status', 'txn_items', 'item_rules',
   ];
 
   Future<String> backupJson({bool forCloud = false}) async {
@@ -1512,7 +1651,7 @@ class AppState extends ChangeNotifier {
   /// yearly expenses and merchant rules. Bank SMS are read again only from [smsFrom].
   Future<void> deleteAllEntries(DateTime smsFrom) async {
     await db.transaction((tx) async {
-      for (final t in ['txns', 'sms_inbox', 'alerts', 'plan_status', 'fund_status']) {
+      for (final t in ['txns', 'txn_items', 'sms_inbox', 'alerts', 'plan_status', 'fund_status']) {
         await tx.delete(t);
       }
     });
@@ -1522,6 +1661,7 @@ class AppState extends ChangeNotifier {
     reviewWindow = null;
     lastAutoAdded = 0;
     await _loadTxns();
+    await _loadItems();
     await _loadPending();
     await _loadPlans();
     await _loadFunds();
@@ -1603,6 +1743,7 @@ class AppState extends ChangeNotifier {
     if (!setupRestore) await setSetting('onboarded', '1', notify: false);
     await _loadCategories();
     await _loadTxns();
+    await _loadItems();
     await _loadOverrides();
     await _loadRules();
     await _loadPending();

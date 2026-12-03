@@ -10,6 +10,8 @@ import '../tour.dart';
 import '../widgets.dart';
 import 'profile.dart' show accountIcon, editAccount;
 import 'review.dart' show frequentCategories, pickCategory;
+import '../receipts.dart' show groceriesCategory;
+import 'receipt_scan.dart' show scanReceipt;
 
 /// Calculator-style entry: amount on a number pad, one tap for the category, save.
 class QuickAddScreen extends StatefulWidget {
@@ -38,6 +40,27 @@ class _QuickAddScreenState extends State<QuickAddScreen> {
   void _foldPad() => padOpen = false;
 
   String get merchant => merchantCtl.text.trim();
+
+  /// A new entry straight from a receipt: its total, store and date, split into what was bought.
+  Future<void> _scanNew() async {
+    final main = categoryId ?? groceriesCategory?.id ?? frequentCategories('expense').first.id;
+    final nav = Navigator.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    final typed = merchant;
+    final acc = accountId;
+    final ok = await scanReceipt(context, mainCategoryId: main, merchant: typed, onSave: (lines, r) async {
+      final total = (lines.fold(0.0, (s, l) => s + l.price) * 100).round() / 100;
+      final today = isoDate(DateTime.now());
+      final d = r.date != null && r.date!.compareTo(today) <= 0 ? r.date! : isoDate(date);
+      final t = Txn(kind: 'expense', amount: total, categoryId: main, date: d,
+          merchant: typed.isNotEmpty ? typed : r.merchant, accountId: acc);
+      await app.saveTxn(t);
+      await app.saveSplit(t, lines);
+    });
+    if (!ok) return;
+    nav.pop();
+    messenger.showSnackBar(const SnackBar(content: T('Receipt saved. Its items will be sorted automatically next time.')));
+  }
 
   @override
   void initState() {
@@ -192,6 +215,8 @@ class _QuickAddScreenState extends State<QuickAddScreen> {
                   ),
                 ),
               ),
+              if (kind == 'expense')
+                IconButton(tooltip: tr('Scan receipt'), icon: const Icon(Icons.receipt_long_outlined), onPressed: _scanNew),
               const TourButton(tour: 'quickadd', target: 'info.quickadd'),
             ]),
           ),

@@ -77,11 +77,12 @@ List<MerchantTotal> topMerchants(PeriodStats s, {int limit = 8}) {
     final name = t.label.isEmpty ? (app.cat(t.categoryId)?.display ?? tr('Other')) : t.label;
     final key = name.toLowerCase();
     totals[key] = (totals[key] ?? 0) + t.amount;
-    counts[key] = (counts[key] ?? 0) + 1;
-    cats[key] = t.categoryId;
+    // the extra parts of a split receipt are the same purchase
+    counts[key] = (counts[key] ?? 0) + (t.parentId == null ? 1 : 0);
+    if (t.parentId == null) cats[key] = t.categoryId;
     display[key] = name;
   }
-  final out = totals.keys.map((k) => MerchantTotal(display[k]!, totals[k]!, counts[k]!, cats[k]!)).toList()
+  final out = totals.keys.map((k) => MerchantTotal(display[k]!, totals[k]!, counts[k]! < 1 ? 1 : counts[k]!, cats[k] ?? 0)).toList()
     ..sort((a, b) => b.total.compareTo(a.total));
   return out.take(limit).toList();
 }

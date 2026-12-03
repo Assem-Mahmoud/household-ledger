@@ -13,6 +13,7 @@ import '../lock.dart';
 import '../cloud.dart';
 import '../widgets.dart';
 import 'teach.dart';
+import 'receipt_scan.dart' show showReceiptSetup;
 import 'profile.dart';
 
 class SettingsScreen extends StatelessWidget {
@@ -66,6 +67,13 @@ class SettingsScreen extends StatelessWidget {
 
             _header(context, 'Security'),
             ...appLockTiles(context),
+            ListTile(
+              leading: const Icon(Icons.receipt_long_outlined),
+              title: const T('Receipt scanning'),
+              subtitle: const T('This phone\'s code for approving AI receipt reading'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => showReceiptSetup(context),
+            ),
 
             _header(context, 'Bank SMS'),
             SwitchListTile(

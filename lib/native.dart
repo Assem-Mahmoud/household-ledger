@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/services.dart';
 
 /// Thin wrapper over the Kotlin side (MainActivity.kt).
@@ -72,6 +74,47 @@ class Native {
 
   /// Lets the user pick a file (Downloads, Drive, Gmail attachment…) and returns its text, or null if cancelled.
   static Future<String?> pickFileText() => _ch.invokeMethod<String>('pickFile');
+
+  /// A receipt from the camera app ([camera]) or a picked image / PDF: {'mime', 'bytes'}, or null if cancelled.
+  /// Throws a PlatformException when there is no camera app or picker.
+  static Future<(String, Uint8List)?> receipt({required bool camera}) async {
+    final r = await _ch.invokeMapMethod<String, dynamic>(camera ? 'captureReceipt' : 'pickReceipt');
+    if (r == null || r['bytes'] == null) return null;
+    return (r['mime'] as String? ?? 'image/jpeg', r['bytes'] as Uint8List);
+  }
+
+  /// This app's package name and signing-certificate SHA-1 (upper-case hex, no colons).
+  static Future<(String, String)> appSignature() async {
+    try {
+      final r = await _ch.invokeMapMethod<String, String>('appSignature');
+      return (r?['package'] ?? '', r?['sha1'] ?? '');
+    } catch (_) {
+      return ('', '');
+    }
+  }
+
+  static Future<bool> installedFromPlay() async {
+    try {
+      return await _ch.invokeMethod<bool>('installedFromPlay') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// The App Check debug secret Firebase uses on this phone (null until App Check has started once).
+  static Future<String?> appCheckToken(String appId) async {
+    try {
+      return await _ch.invokeMethod<String>('appCheckToken', {'appId': appId});
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> seedAppCheckToken(String appId, String token) async {
+    try {
+      await _ch.invokeMethod('seedAppCheckToken', {'appId': appId, 'token': token});
+    } catch (_) {}
+  }
 
   static Future<void> notify(int id, String title, String body) async {
     try {

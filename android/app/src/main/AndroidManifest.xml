@@ -55,12 +55,22 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <!-- Lets the camera app save the receipt photo into the app's private cache -->
+        <provider
+            android:name=".ReceiptProvider"
+            android:authorities="com.assem.shahri.receipts"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
     </application>
 
     <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>

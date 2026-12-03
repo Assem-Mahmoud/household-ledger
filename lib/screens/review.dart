@@ -13,6 +13,8 @@ import 'settings.dart' show SendersScreen;
 import '../widgets.dart';
 import 'profile.dart' show accountIcon, editAccount;
 import 'teach.dart';
+import '../receipts.dart' show groceriesCategory;
+import 'receipt_scan.dart' show scanReceipt;
 
 /// Bank SMS waiting for confirmation, one at a time. Shown inside the Activity tab.
 class ReviewScreen extends StatefulWidget {
@@ -422,6 +424,24 @@ class _ReviewCardState extends State<ReviewCard> {
     }
   }
 
+  /// Reads the receipt for this purchase and saves it split into what was bought.
+  Future<void> _scan() async {
+    if (amount <= 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: T('Check the amount and pick a category first.')));
+      return;
+    }
+    final main = categoryId ?? groceriesCategory?.id ?? frequentCategories('expense').first.id;
+    final it = widget.item;
+    final amt = amount, k = kind, m = merchant, d = isoDate(date), acc = accountId, rem = remember, note = noteCtl.text;
+    final messenger = ScaffoldMessenger.of(context);
+    final ok = await scanReceipt(context, mainCategoryId: main, expected: amt, merchant: m, onSave: (lines, r) async {
+      await app.confirmSms(it, amount: amt, kind: k, categoryId: main, merchant: m, date: d, remember: rem, accountId: acc, note: note);
+      final t = app.txnForSms(it.smsKey);
+      if (t != null) await app.saveSplit(t, lines);
+    });
+    if (ok) messenger.showSnackBar(const SnackBar(content: T('Receipt saved. Its items will be sorted automatically next time.')));
+  }
+
   Future<void> _editText(String title, String value, bool number, ValueChanged<String> onSave) async {
     final ctl = TextEditingController(text: value);
     final v = await showDialog<String>(
@@ -622,6 +642,20 @@ class _ReviewCardState extends State<ReviewCard> {
               ],
             ),
             ])),
+            if (kind == 'expense') ...[
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  foregroundColor: c.primary,
+                  side: BorderSide(color: c.primary.withOpacity(0.6)),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+                icon: const Icon(Icons.receipt_long_outlined, size: 20),
+                label: const T('Scan receipt to split'),
+                onPressed: _scan,
+              ),
+            ],
             if (app.activeAccounts.length > 1) ...[
               const SizedBox(height: 10),
               SingleChildScrollView(

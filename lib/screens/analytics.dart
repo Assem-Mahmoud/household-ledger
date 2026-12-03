@@ -11,6 +11,7 @@ import '../theme.dart';
 import '../tour.dart';
 import '../widgets.dart';
 import 'profile.dart' show accountIcon;
+import 'category_detail.dart';
 
 class AnalyticsScreen extends StatelessWidget {
   const AnalyticsScreen({super.key});
@@ -285,7 +286,10 @@ class AnalyticsScreen extends StatelessWidget {
     } else if (v > 0) {
       delta = tr('new');
     }
-    return Padding(
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: () => Navigator.push(context, MaterialPageRoute(builder: (_) => CategoryDetailScreen(categoryId: catId, period: app.period))),
+      child: Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
         Row(children: [
@@ -312,7 +316,7 @@ class AnalyticsScreen extends StatelessWidget {
         Text(trn(count, '{p}% of spending · {n} entry', '{p}% of spending · {n} entries', {'p': (share * 100).round()}),
             style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
       ]),
-    );
+    ));
   }
 
   Widget _ruleRow(BuildContext context, String label, double actual, double target, bool lowerIsBetter) {
