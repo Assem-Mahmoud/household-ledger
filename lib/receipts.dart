@@ -1,6 +1,7 @@
 // Receipt scanning: a photo of a bill is read by Gemini (through Firebase AI Logic) into items with
 // prices, each put in one of the user's categories and, for groceries, a sub-category.
 // The request carries an App Check token, so only this app can use the project's AI quota.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -72,7 +73,8 @@ class ReceiptError implements Exception {
 
 class ReceiptAI {
   /// Newest model first; the next one is tried if a model isn't available to the project.
-  static const _models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite'];
+  /// Fast lite model first (receipts are mostly reading text); the bigger model if it fails.
+  static const _models = ['gemini-3.5-flash-lite', 'gemini-3.8-flash'];
 
   /// A tester secret registered once in Firebase (App Check → Manage debug tokens), set at build time.
   static const _sharedDebugToken = String.fromEnvironment('APPCHECK_DEBUG_TOKEN');
@@ -159,26 +161,30 @@ class ReceiptAI {
       if (idToken != null) headers['Authorization'] = 'Firebase $idToken';
     } catch (_) {}
 
-    Map<String, dynamic>? json;
-    ReceiptError? last;
+    final payload = jsonEncode(body);
+    final problems = <String>[];
     for (final model in _models) {
       final uri = Uri.https('firebasevertexai.googleapis.com', 'v1beta/projects/${opts.projectId}/models/$model:generateContent');
-      final (code, text) = await _post(uri, headers, jsonEncode(body));
-      if (code == 200) {
-        json = jsonDecode(text) as Map<String, dynamic>;
-        break;
+      final started = DateTime.now();
+      try {
+        final (code, text) = await _post(uri, headers, payload);
+        final secs = DateTime.now().difference(started).inSeconds;
+        if (code == 200) {
+          return _parse(jsonDecode(text) as Map<String, dynamic>, mainCategoryId, cats);
+        }
+        debugPrint('Receipt AI $model: $code $text');
+        if (code == 401 || code == 403) throw ReceiptError('setup', '$code ${_errText(text)}');
+        if (code == 429) throw ReceiptError('busy', _errText(text));
+        problems.add('$model: $code ${_errText(text)} (${secs}s)');
+      } on ReceiptError catch (e) {
+        if (e.kind == 'setup' || e.kind == 'busy' || e.kind == 'unreadable') rethrow;
+        problems.add('$model: ${e.detail} (${DateTime.now().difference(started).inSeconds}s)');
+      } on FormatException catch (e) {
+        problems.add('$model: bad reply ${e.message}');
       }
-      debugPrint('Receipt AI $model: $code $text');
-      if (code == 404) {
-        last = ReceiptError('failed', 'model $model not found');
-        continue; // try the next model
-      }
-      if (code == 401 || code == 403) throw ReceiptError('setup', _errText(text));
-      if (code == 429) throw ReceiptError('busy', _errText(text));
-      throw ReceiptError('failed', '$code ${_errText(text)}');
     }
-    if (json == null) throw last ?? ReceiptError('failed');
-    return _parse(json, mainCategoryId, cats);
+    final offline = problems.isNotEmpty && problems.every((p) => p.contains('[offline]'));
+    throw ReceiptError(offline ? 'offline' : 'failed', problems.join('\n').replaceAll('[offline] ', ''));
   }
 
   static Future<(int, String)> _post(Uri uri, Map<String, String> headers, String body) async {
@@ -187,15 +193,17 @@ class ReceiptAI {
       final req = await client.postUrl(uri);
       headers.forEach(req.headers.set);
       req.add(utf8.encode(body));
-      final res = await req.close().timeout(const Duration(seconds: 90));
+      final res = await req.close().timeout(const Duration(seconds: 60));
       final text = await res.transform(utf8.decoder).join();
       return (res.statusCode, text);
     } on SocketException catch (e) {
-      throw ReceiptError('offline', e.message);
+      throw ReceiptError('failed', '[offline] ${e.message}');
     } on HandshakeException catch (e) {
-      throw ReceiptError('offline', e.message);
+      throw ReceiptError('failed', '[offline] ${e.message}');
     } on HttpException catch (e) {
-      throw ReceiptError('offline', e.message);
+      throw ReceiptError('failed', '[offline] ${e.message}');
+    } on TimeoutException {
+      throw ReceiptError('failed', 'no answer within 60 s');
     } on Exception catch (e) {
       throw ReceiptError('failed', '$e');
     } finally {

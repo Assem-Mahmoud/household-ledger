@@ -162,7 +162,13 @@ Future<void> showReceiptError(BuildContext context, ReceiptError e) async {
       context: context,
       builder: (c) => AlertDialog(
         title: const T('Couldn\'t read the receipt'),
-        content: Text(e.message),
+        content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(e.message),
+          if (e.detail.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SelectableText(e.detail, style: TextStyle(fontSize: 11.5, color: lc.muted)),
+          ],
+        ]),
         actions: [FilledButton(onPressed: () => Navigator.pop(c), child: const T('OK'))],
       ),
     );
