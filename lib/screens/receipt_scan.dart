@@ -335,7 +335,8 @@ class _ReceiptItemsScreenState extends State<ReceiptItemsScreen> {
         if (price == null || price == 0 || nameCtl.text.trim().isEmpty) return;
         it
           ..name = nameCtl.text.trim()
-          ..price = (price * 100).round() / 100;
+          ..price = (price * 100).round() / 100
+          ..doubt = false;
         if (it.raw.isEmpty && isNew) it.raw = it.name;
         if (isNew) {
           lines.add(it);
@@ -393,6 +394,9 @@ class _ReceiptItemsScreenState extends State<ReceiptItemsScreen> {
       });
     if (!_opened && keys.isNotEmpty) {
       open.add(keys.first);
+      for (final k in keys) {
+        if (groups[k]!.any((l) => l.doubt)) open.add(k);
+      }
       _opened = true;
     }
     final byCat = <int, double>{};
@@ -403,6 +407,10 @@ class _ReceiptItemsScreenState extends State<ReceiptItemsScreen> {
     final t = widget.expected;
     final matches = t == null || (sum - t).abs() < 0.01;
     final hasAdjust = lines.any((l) => l.raw == _adjustKey);
+    final itemsSum = lines.where((l) => l.raw != _adjustKey).fold(0.0, (s, l) => s + l.price);
+    final adjust = sum - itemsSum;
+    final doubts = lines.where((l) => l.doubt).length;
+    final ok = matches && !hasAdjust && doubts == 0;
 
     return Scaffold(
       appBar: AppBar(
@@ -415,23 +423,27 @@ class _ReceiptItemsScreenState extends State<ReceiptItemsScreen> {
         Container(
           margin: const EdgeInsets.fromLTRB(16, 4, 16, 8),
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(color: matches && !hasAdjust ? c.primarySoft : c.attnBg, borderRadius: BorderRadius.circular(16)),
+          decoration: BoxDecoration(color: ok ? c.primarySoft : c.attnBg, borderRadius: BorderRadius.circular(16)),
           child: Row(children: [
-            Icon(matches && !hasAdjust ? Icons.check_circle : Icons.info_outline, color: matches && !hasAdjust ? c.primary : c.attnText),
+            Icon(ok ? Icons.check_circle : Icons.info_outline, color: ok ? c.primary : c.attnText),
             const SizedBox(width: 10),
             Expanded(
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Text(trn(itemCount, '{n} item adds up to {a}', '{n} items add up to {a}', {'a': fmt(sum, decimals: 2)}),
-                    style: TextStyle(fontWeight: FontWeight.w700, color: matches && !hasAdjust ? c.onPrimarySoft : c.attnText)),
+                Text(trn(itemCount, '{n} item adds up to {a}', '{n} items add up to {a}', {'a': fmt(itemsSum, decimals: 2)}),
+                    style: TextStyle(fontWeight: FontWeight.w700, color: ok ? c.onPrimarySoft : c.attnText)),
                 Text(
                   !matches
                       ? tr('The bank charged {a}. Edit an item or the Adjustment so they match.', {'a': fmt(t ?? 0, decimals: 2)})
-                      : hasAdjust
+                      : doubts > 0
+                          ? trn(doubts, 'Check the item marked ⚠: its price may be misread.', 'Check the {n} items marked ⚠: their prices may be misread.')
+                          : hasAdjust && adjust.abs() >= 1
+                          ? tr('That is {d} different from the total. Some prices may be misread: check them against the receipt. What is left is in "Adjustment".', {'d': fmt(adjust.abs(), decimals: 2)})
+                          : hasAdjust
                           ? tr('The difference from the total is in "Adjustment" (discount, VAT or rounding). Tap to change it.')
                           : t != null
                               ? tr('Same as the bank SMS')
                               : tr('Check the items, then save'),
-                  style: TextStyle(fontSize: 12.5, color: matches && !hasAdjust ? c.onPrimarySoft : c.attnText),
+                  style: TextStyle(fontSize: 12.5, color: ok ? c.onPrimarySoft : c.attnText),
                 ),
               ]),
             ),
@@ -545,10 +557,12 @@ class _ReceiptItemsScreenState extends State<ReceiptItemsScreen> {
                   Expanded(
                     child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                       Text(l.name, style: TextStyle(fontSize: 14, color: c.text, fontStyle: l.raw == _adjustKey ? FontStyle.italic : null)),
-                      if (l.qty.isNotEmpty) Text(l.qty, style: TextStyle(fontSize: 11.5, color: c.muted)),
+                      if (l.qty.isNotEmpty && l.qty != '1') Text(l.qty, style: TextStyle(fontSize: 11.5, color: c.muted)),
                     ]),
                   ),
-                  Text(fmt(l.price, decimals: 2), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, fontFeatures: tabular, color: c.text)),
+                  if (l.doubt) ...[Icon(Icons.warning_amber_rounded, size: 18, color: c.attnText), const SizedBox(width: 4)],
+                  Text(fmt(l.price, decimals: 2),
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, fontFeatures: tabular, color: l.doubt ? c.attnText : c.text)),
                 ]),
               ),
             ),

@@ -898,4 +898,6 @@ const arabic = <String, String>{
   "Too many scans right now. Try again in a minute.": "عدد كبير من عمليات المسح الآن. حاول بعد دقيقة.",
   "Scan receipt to split": "امسح الفاتورة لتقسيمها",
   "This phone's code for approving AI receipt reading": "رمز هذا الجوال لاعتماد قراءة الفواتير بالذكاء الاصطناعي",
+  "Check the {n} items marked ⚠: their prices may be misread.": "راجع الأصناف المعلَّمة ⚠ (العدد: {n})، فقد تكون أسعارها مقروءة خطأ.",
+  "That is {d} different from the total. Some prices may be misread: check them against the receipt. What is left is in \"Adjustment\".": "الفرق عن الإجمالي {d}. قد تكون بعض الأسعار مقروءة خطأ، فطابقها مع الفاتورة. وما تبقّى في سطر «تسوية».",
 };

@@ -52,6 +52,12 @@ class ReceiptResult {
   final double total; // the receipt's own total (0 if not printed)
   final List<TxnItem> items;
   ReceiptResult(this.merchant, this.date, this.total, this.items);
+
+  double get sum => items.fold(0.0, (s, i) => s + i.price);
+  int get doubts => items.where((i) => i.doubt).length;
+
+  /// How far the reading is from adding up: 0 is a clean read.
+  double get miss => (total > 0 ? (sum - total).abs() : 0) + doubts * 5;
 }
 
 class ReceiptError implements Exception {
@@ -163,6 +169,7 @@ class ReceiptAI {
 
     final payload = jsonEncode(body);
     final problems = <String>[];
+    ReceiptResult? best;
     for (final model in _models) {
       final uri = Uri.https('firebasevertexai.googleapis.com', 'v1beta/projects/${opts.projectId}/models/$model:generateContent');
       final started = DateTime.now();
@@ -170,7 +177,14 @@ class ReceiptAI {
         final (code, text) = await _post(uri, headers, payload);
         final secs = DateTime.now().difference(started).inSeconds;
         if (code == 200) {
-          return _parse(jsonDecode(text) as Map<String, dynamic>, mainCategoryId, cats);
+          final r = _parse(jsonDecode(text) as Map<String, dynamic>, mainCategoryId, cats);
+          debugPrint('Receipt AI $model: ${r.items.length} items, sum ${r.sum}, total ${r.total}, doubts ${r.doubts} (${secs}s)');
+          final prev = best;
+          final chosen = (prev == null || r.miss < prev.miss) ? r : prev;
+          best = chosen;
+          // a clean read (items add up to the printed total, every line checks out) needs no second opinion
+          if (chosen.miss < 0.05) return chosen;
+          continue; // let the stronger model read it too, keep the better reading
         }
         debugPrint('Receipt AI $model: $code $text');
         if (code == 401 || code == 403) throw ReceiptError('setup', '$code ${_errText(text)}');
@@ -183,6 +197,7 @@ class ReceiptAI {
         problems.add('$model: bad reply ${e.message}');
       }
     }
+    if (best != null) return best;
     final offline = problems.isNotEmpty && problems.every((p) => p.contains('[offline]'));
     throw ReceiptError(offline ? 'offline' : 'failed', problems.join('\n').replaceAll('[offline] ', ''));
   }
@@ -224,12 +239,23 @@ class ReceiptAI {
 You read shop receipts for a household budget app (Saudi Arabia and other Arab countries; receipts may be in Arabic, English or both).
 Read every purchased line item on the receipt in the images (several images are parts of the same long receipt, in order; don't repeat lines that appear in two images).
 
-For each item give:
-- raw: the item text exactly as printed.
+Be careful to keep each price with its own item. On many Saudi supermarket receipts (LULU, Panda, Othaim, Danube, Carrefour) one item is a block of lines in this order:
+  1. a code line: barcode, then "N x" and the unit price (weighed items have no "x" and no unit price), then a tax code like S6
+  2. the Arabic name
+  3. the English name, with the LINE TOTAL at the right end of the same line
+  4. optional promotion lines under it, e.g. "1.*HAPPINESS PROMO  -9.96": a discount for THIS item
+The code line that comes AFTER an item's names starts the NEXT item; never take a price from it. The line total of an item is the number on its own English name line.
+Check each item: N × unit price must equal the line total. And all item prices together must equal the receipt's grand total; if they don't, re-read the receipt before answering.
+
+For each item give, in this order:
+- count: the N before "x" on its code line (1 if there is none).
+- unit_price: the price after "x" on its code line, or 0 if there is none.
+- raw: the item name as printed (the English name line if there is one, else the Arabic).
 - name_en: a short, clear English name a person would say (e.g. "Chicken breast", "Basmati rice 5kg"). Expand abbreviations.
 - name_ar: the same short name in Modern Standard Arabic.
-- qty: quantity or weight as printed (e.g. "2", "1.2 kg"), or "" if none.
-- price: the final amount paid for that line (quantity × unit price, after any discount printed on that line), as a number.
+- qty: quantity or weight in words, only when it isn't 1 (e.g. "3", "1.2 kg"), else "".
+- line_total: the amount at the end of the item's name line.
+- promo: the total of the discount lines under this item, as a positive number, else 0.
 - category: one of these budget categories, exactly as written: ${categories.join(' | ')}. Food, drinks and household cleaning/paper supplies from a supermarket go to "Groceries". Shampoo, soap, cosmetics, razors go to "Personal care" when it exists. Medicine goes to "Health". Clothes, electronics, toys and other non-food goods go to "Shopping". When unsure, use "$main".
 - sub: only for category "Groceries": meat (meat, chicken, fish, seafood), veg (vegetables, fruit, herbs), dairy (milk, cheese, yogurt, laban, eggs, butter), pantry (rice, flour, oil, sugar, pasta, canned food, spices, tea, coffee, dates), household (detergent, tissues, cleaning, bags, foil), snacks (soft drinks, water, juice, chips, chocolate, sweets, biscuits, ice cream), bakery (bread, cakes, pastries), other. For every other category use "none".
 
@@ -252,19 +278,24 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
             'items': {
               'type': 'OBJECT',
               'properties': {
+                'count': {'type': 'NUMBER'},
+                'unit_price': {'type': 'NUMBER'},
                 'raw': {'type': 'STRING'},
                 'name_en': {'type': 'STRING'},
                 'name_ar': {'type': 'STRING'},
                 'qty': {'type': 'STRING'},
-                'price': {'type': 'NUMBER'},
+                'line_total': {'type': 'NUMBER'},
+                'promo': {'type': 'NUMBER'},
                 'category': {'type': 'STRING', 'format': 'enum', 'enum': categories},
                 'sub': {'type': 'STRING', 'format': 'enum', 'enum': [...subCats.map((s) => s.key), 'none']},
               },
-              'required': ['raw', 'name_en', 'name_ar', 'qty', 'price', 'category', 'sub'],
+              'required': ['count', 'unit_price', 'raw', 'name_en', 'name_ar', 'qty', 'line_total', 'promo', 'category', 'sub'],
+              'propertyOrdering': ['count', 'unit_price', 'raw', 'name_en', 'name_ar', 'qty', 'line_total', 'promo', 'category', 'sub'],
             },
           },
         },
         'required': ['is_receipt', 'merchant', 'date', 'total', 'prices_include_vat', 'vat', 'discount', 'items'],
+        'propertyOrdering': ['is_receipt', 'merchant', 'date', 'items', 'total', 'prices_include_vat', 'vat', 'discount'],
       };
 
   static double _num(Object? v) => v is num ? v.toDouble() : double.tryParse('$v') ?? 0;
@@ -289,8 +320,13 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
     final byName = {for (final c in cats) c.name.toLowerCase(): c.id};
     final items = <TxnItem>[];
     for (final r in raw.whereType<Map>()) {
-      final price = _num(r['price']);
-      if (price == 0) continue;
+      final count = _num(r['count']);
+      final unit = _num(r['unit_price']);
+      final lineTotal = _num(r['line_total']);
+      final price = lineTotal - _num(r['promo']).abs();
+      if (lineTotal == 0) continue;
+      // the code line and the name line disagree: a price was probably taken from the next item
+      final doubt = unit > 0 && count > 0 && (count * unit - lineTotal).abs() > 0.05;
       final printed = '${r['raw'] ?? ''}'.trim();
       final en = '${r['name_en'] ?? ''}'.trim();
       final ar = '${r['name_ar'] ?? ''}'.trim();
@@ -315,7 +351,7 @@ Skip lines that are not items: subtotals, VAT lines, payment, change, card numbe
         price: (price * 100).round() / 100,
         categoryId: catId,
         sub: sub,
-      ));
+      )..doubt = doubt);
     }
     if (items.isEmpty) throw ReceiptError('unreadable');
 

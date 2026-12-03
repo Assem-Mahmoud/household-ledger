@@ -139,6 +139,9 @@ class TxnItem {
   int categoryId;
   String sub; // sub-category key, e.g. 'meat' (see receipts.dart), '' when none
 
+  /// Not stored: the AI's reading of this line didn't check out (quantity × unit price ≠ line total).
+  bool doubt = false;
+
   TxnItem({
     this.id,
     this.txnId = 0,
@@ -150,7 +153,7 @@ class TxnItem {
     this.sub = '',
   });
 
-  TxnItem copy() => TxnItem(id: id, txnId: txnId, name: name, raw: raw, qty: qty, price: price, categoryId: categoryId, sub: sub);
+  TxnItem copy() => TxnItem(id: id, txnId: txnId, name: name, raw: raw, qty: qty, price: price, categoryId: categoryId, sub: sub)..doubt = doubt;
 
   factory TxnItem.fromMap(Map<String, Object?> m) => TxnItem(
         id: m['id'] as int?,
